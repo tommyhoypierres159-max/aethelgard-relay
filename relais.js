@@ -1,84 +1,113 @@
+const http = require("http");
 const { WebSocketServer } = require("ws");
 
-const PORT = process.env.PORT || 8080;
-const wss = new WebSocketServer({ port: PORT, maxPayload: 4096 });
+const PORT = process.env.PORT || 3000;
 
-const rooms = new Map();
-const roomBuffers = new Map();
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("Aethelgard Online WebSocket Relay OK");
+});
 
-function joinRoom(ws, roomKey) {
-  if (ws.roomKey === roomKey) return;
-  if (ws.roomKey && rooms.has(ws.roomKey)) {
-    rooms.get(ws.roomKey).delete(ws);
-    if (rooms.get(ws.roomKey).size === 0) {
-      rooms.delete(ws.roomKey);
-      roomBuffers.delete(ws.roomKey);
-    }
+const wss = new WebSocketServer({ server });
+
+// Associe chaque socket a son serveur ("Aethelgard", "Velorisk", "Sylavania") et son identifiant joueur
+const clients = new Map();
+
+function broadcastToServer(srvName, payloadStr, senderWs = null) {
+  if (!srvName) return;
+  for (const [ws, meta] of clients.entries()) {
+    if (ws === senderWs) continue;
+    if (ws.readyState !== ws.OPEN) continue;
+    if (meta.srv !== srvName) continue;
+    ws.send(payloadStr);
   }
-  ws.roomKey = roomKey;
-  if (!rooms.has(roomKey)) rooms.set(roomKey, new Set());
-  rooms.get(roomKey).add(ws);
 }
 
 wss.on("connection", (ws) => {
+  clients.set(ws, { srv: null, id: null });
   ws.isAlive = true;
-  ws.msgCount = 0;
-  ws.on("pong", () => { ws.isAlive = true; });
+
+  ws.on("pong", () => {
+    ws.isAlive = true;
+  });
 
   ws.on("message", (raw) => {
-    if (++ws.msgCount > 25) return;
-    let pkt;
-    try { pkt = JSON.parse(raw.toString()); } catch { return; }
-    if (!pkt || !pkt.srv || !pkt.z) return;
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString("utf8"));
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
 
-    const roomKey = `${pkt.srv}:${pkt.z}`;
-    joinRoom(ws, roomKey);
+    const meta = clients.get(ws) || { srv: null, id: null };
+    const srvName = typeof msg.srv === "string" && msg.srv.trim() ? msg.srv.trim() : meta.srv;
+    const playerId = typeof msg.id === "string" ? msg.id : (typeof msg.fromId === "string" ? msg.fromId : meta.id);
 
-    if (pkt.type === "AETH_ZONE_CHAT") {
-      const peers = rooms.get(roomKey);
-      if (!peers) return;
-      const out = JSON.stringify(pkt);
-      peers.forEach((client) => {
-        if (client !== ws && client.readyState === 1) client.send(out);
+    if (srvName) meta.srv = srvName;
+    if (playerId) meta.id = playerId;
+    clients.set(ws, meta);
+
+    if (msg.type === "AETH_PEER_LEAVE" && meta.srv && meta.id) {
+      const leavePayload = JSON.stringify({
+        type: "AETH_PEER_LEAVE",
+        id: meta.id,
+        srv: meta.srv,
+        ts: Date.now()
       });
-    } else if (pkt.type === "AETH_PEER_ENC") {
-      if (!roomBuffers.has(roomKey)) roomBuffers.set(roomKey, []);
-      roomBuffers.get(roomKey).push(pkt);
+      broadcastToServer(meta.srv, leavePayload, ws);
+      return;
+    }
+
+    if (meta.srv) {
+      broadcastToServer(meta.srv, JSON.stringify(msg), ws);
     }
   });
 
   ws.on("close", () => {
-    if (ws.roomKey && rooms.has(ws.roomKey)) {
-      rooms.get(ws.roomKey).delete(ws);
-      if (rooms.get(ws.roomKey).size === 0) {
-        rooms.delete(ws.roomKey);
-        roomBuffers.delete(ws.roomKey);
-      }
+    const meta = clients.get(ws);
+    clients.delete(ws);
+    if (meta && meta.srv && meta.id) {
+      broadcastToServer(
+        meta.srv,
+        JSON.stringify({
+          type: "AETH_PEER_LEAVE",
+          id: meta.id,
+          srv: meta.srv,
+          ts: Date.now()
+        }),
+        ws
+      );
     }
+  });
+
+  ws.on("error", () => {
+    clients.delete(ws);
   });
 });
 
-setInterval(() => {
-  for (const [roomKey, batch] of roomBuffers.entries()) {
-    if (!batch.length) continue;
-    const peers = rooms.get(roomKey);
-    if (peers && peers.size > 1) {
-      const payload = JSON.stringify({ type: "AETH_BATCH", items: batch });
-      peers.forEach((client) => {
-        if (client.readyState === 1) client.send(payload);
-      });
+// Garde les connexions actives propres sur les hebergeurs gratuits
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) {
+      const meta = clients.get(ws);
+      clients.delete(ws);
+      ws.terminate();
+      if (meta && meta.srv && meta.id) {
+        broadcastToServer(
+          meta.srv,
+          JSON.stringify({ type: "AETH_PEER_LEAVE", id: meta.id, srv: meta.srv, ts: Date.now() })
+        );
+      }
+      continue;
     }
-    roomBuffers.set(roomKey, []);
-  }
-}, 100);
-
-setInterval(() => {
-  wss.clients.forEach((ws) => {
-    ws.msgCount = 0;
-    if (!ws.isAlive) return ws.terminate();
     ws.isAlive = false;
     ws.ping();
-  });
-}, 10000);
+  }
+}, 25000);
 
-console.log(`Relais WebSocket Aethelgard actif sur le port ${PORT}`);
+wss.on("close", () => clearInterval(heartbeat));
+
+server.listen(PORT, () => {
+  console.log("Relais Aethelgard demarre sur le port " + PORT);
+});
