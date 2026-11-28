@@ -8,10 +8,37 @@ const server = http.createServer((req, res) => {
   res.end("Aethelgard Online WebSocket Relay OK");
 });
 
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, maxPayload: 16384 });
 
-// Associe chaque socket a son serveur ("Aethelgard", "Velorisk", "Sylavania") et son identifiant joueur
+// clients: Map<WebSocket, { srv: string|null, id: string|null, roomKey: string|null, msgCount: number }>
 const clients = new Map();
+const rooms = new Map();       // "Serveur:Zone" -> Set<WebSocket>
+const roomBuffers = new Map(); // "Serveur:Zone" -> Array<object>
+
+function joinRoom(ws, meta, roomKey) {
+  if (!roomKey || meta.roomKey === roomKey) return;
+  if (meta.roomKey && rooms.has(meta.roomKey)) {
+    rooms.get(meta.roomKey).delete(ws);
+    if (rooms.get(meta.roomKey).size === 0) {
+      rooms.delete(meta.roomKey);
+      roomBuffers.delete(meta.roomKey);
+    }
+  }
+  meta.roomKey = roomKey;
+  if (!rooms.has(roomKey)) rooms.set(roomKey, new Set());
+  rooms.get(roomKey).add(ws);
+}
+
+function removeFromRoom(ws, meta) {
+  if (meta && meta.roomKey && rooms.has(meta.roomKey)) {
+    rooms.get(meta.roomKey).delete(ws);
+    if (rooms.get(meta.roomKey).size === 0) {
+      rooms.delete(meta.roomKey);
+      roomBuffers.delete(meta.roomKey);
+    }
+    meta.roomKey = null;
+  }
+}
 
 function broadcastToServer(srvName, payloadStr, senderWs = null) {
   if (!srvName) return;
@@ -23,8 +50,20 @@ function broadcastToServer(srvName, payloadStr, senderWs = null) {
   }
 }
 
+function sendPeerLeave(ws, meta) {
+  if (!meta || !meta.srv || !meta.id) return;
+  const leavePayload = JSON.stringify({
+    type: "AETH_PEER_LEAVE",
+    id: meta.id,
+    srv: meta.srv,
+    ts: Date.now()
+  });
+  broadcastToServer(meta.srv, leavePayload, ws);
+}
+
 wss.on("connection", (ws) => {
-  clients.set(ws, { srv: null, id: null });
+  const meta = { srv: null, id: null, roomKey: null, msgCount: 0 };
+  clients.set(ws, meta);
   ws.isAlive = true;
 
   ws.on("pong", () => {
@@ -32,82 +71,99 @@ wss.on("connection", (ws) => {
   });
 
   ws.on("message", (raw) => {
-    let msg;
+    meta.msgCount++;
+    if (meta.msgCount > 60) return;
+
+    let pkt;
     try {
-      msg = JSON.parse(raw.toString("utf8"));
+      pkt = JSON.parse(raw.toString("utf8"));
     } catch {
       return;
     }
-    if (!msg || typeof msg !== "object") return;
+    if (!pkt || typeof pkt !== "object") return;
 
-    const meta = clients.get(ws) || { srv: null, id: null };
-    const srvName = typeof msg.srv === "string" && msg.srv.trim() ? msg.srv.trim() : meta.srv;
-    const playerId = typeof msg.id === "string" ? msg.id : (typeof msg.fromId === "string" ? msg.fromId : meta.id);
+    const srvName = typeof pkt.srv === "string" && pkt.srv.trim() ? pkt.srv.trim() : meta.srv;
+    const playerId =
+      typeof pkt.id === "string" && pkt.id
+        ? pkt.id
+        : (typeof pkt.fromId === "string" && pkt.fromId ? pkt.fromId : meta.id);
 
     if (srvName) meta.srv = srvName;
     if (playerId) meta.id = playerId;
-    clients.set(ws, meta);
 
-    if (msg.type === "AETH_PEER_LEAVE" && meta.srv && meta.id) {
-      const leavePayload = JSON.stringify({
-        type: "AETH_PEER_LEAVE",
-        id: meta.id,
-        srv: meta.srv,
-        ts: Date.now()
-      });
-      broadcastToServer(meta.srv, leavePayload, ws);
+    if (!meta.srv) return;
+
+    if (pkt.type === "AETH_PEER_LEAVE") {
+      removeFromRoom(ws, meta);
+      sendPeerLeave(ws, meta);
       return;
     }
 
-    if (meta.srv) {
-      broadcastToServer(meta.srv, JSON.stringify(msg), ws);
+    if (typeof pkt.z === "string" && pkt.z) {
+      joinRoom(ws, meta, `${meta.srv}:${pkt.z}`);
     }
+
+    if (pkt.type === "AETH_PEER_ENC" && meta.roomKey) {
+      if (!roomBuffers.has(meta.roomKey)) roomBuffers.set(meta.roomKey, []);
+      roomBuffers.get(meta.roomKey).push(pkt);
+      // Diffuse aussi au niveau du serveur pour la liste des connectes et les changements de zone
+      broadcastToServer(meta.srv, JSON.stringify(pkt), ws);
+      return;
+    }
+
+    broadcastToServer(meta.srv, JSON.stringify(pkt), ws);
   });
 
   ws.on("close", () => {
-    const meta = clients.get(ws);
+    const currentMeta = clients.get(ws) || meta;
+    removeFromRoom(ws, currentMeta);
     clients.delete(ws);
-    if (meta && meta.srv && meta.id) {
-      broadcastToServer(
-        meta.srv,
-        JSON.stringify({
-          type: "AETH_PEER_LEAVE",
-          id: meta.id,
-          srv: meta.srv,
-          ts: Date.now()
-        }),
-        ws
-      );
-    }
+    sendPeerLeave(ws, currentMeta);
   });
 
   ws.on("error", () => {
+    const currentMeta = clients.get(ws) || meta;
+    removeFromRoom(ws, currentMeta);
     clients.delete(ws);
   });
 });
 
-// Garde les connexions actives propres sur les hebergeurs gratuits
+// Envoi groupe des positions par zone toutes les 100 ms
+const batchTimer = setInterval(() => {
+  for (const [roomKey, batch] of roomBuffers.entries()) {
+    if (!batch.length) continue;
+    const peers = rooms.get(roomKey);
+    if (peers && peers.size > 1) {
+      const payload = JSON.stringify({ type: "AETH_BATCH", items: batch });
+      for (const client of peers) {
+        if (client.readyState === client.OPEN) client.send(payload);
+      }
+    }
+    roomBuffers.set(roomKey, []);
+  }
+}, 100);
+
+// Reset anti-spam + heartbeat toutes les 10 secondes
 const heartbeat = setInterval(() => {
-  for (const ws of wss.clients) {
+  for (const [ws, meta] of clients.entries()) {
+    meta.msgCount = 0;
     if (ws.isAlive === false) {
-      const meta = clients.get(ws);
+      removeFromRoom(ws, meta);
       clients.delete(ws);
       ws.terminate();
-      if (meta && meta.srv && meta.id) {
-        broadcastToServer(
-          meta.srv,
-          JSON.stringify({ type: "AETH_PEER_LEAVE", id: meta.id, srv: meta.srv, ts: Date.now() })
-        );
-      }
+      sendPeerLeave(ws, meta);
       continue;
     }
     ws.isAlive = false;
     ws.ping();
   }
-}, 25000);
+}, 10000);
 
-wss.on("close", () => clearInterval(heartbeat));
+wss.on("close", () => {
+  clearInterval(batchTimer);
+  clearInterval(heartbeat);
+});
 
 server.listen(PORT, () => {
-  console.log("Relais Aethelgard demarre sur le port " + PORT);
+  console.log("Relais WebSocket Aethelgard actif sur le port " + PORT);
 });

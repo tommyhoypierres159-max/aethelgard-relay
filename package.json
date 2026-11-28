@@ -2,9 +2,9 @@
   "name": "aethelgard-relay",
   "version": "1.0.0",
   "description": "Relais WebSocket temps reel par serveur pour Aethelgard Online",
-  "main": "server.js",
+  "main": "relais.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node relais.js"
   },
   "dependencies": {
     "ws": "^8.18.0"
