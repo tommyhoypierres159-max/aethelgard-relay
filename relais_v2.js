@@ -61,10 +61,11 @@ function handle(ws,m,x){const p=player(m.srv,m.id);if(!p)return;
  if(x.type==='AETH_KOLI_CANCEL'){removeQueue(m.srv,p.id);send(ws,{type:'AETH_KOLI_CANCELLED',srv:m.srv});return}
 }
 function drop(ws,m){if(m.id&&m.srv){presence.delete(key(m.srv,m.id));removeQueue(m.srv,m.id);broadcast(m.srv,{type:'AETH_PEER_LEAVE',id:m.id,srv:m.srv},ws);for(const d of duels.values()){if(d.srv===m.srv&&d.status==='active'&&d.players.some(v=>v.id===m.id)){const other=d.players.find(v=>v.id!==m.id);d.status='finished';d.winnerId=other?.id||null;const packet={type:'AETH_PVP_STATE',srv:m.srv,duel:d};send(presence.get(key(m.srv,other?.id))?.ws,packet);}}}if(m.roomKey&&rooms.has(m.roomKey)){rooms.get(m.roomKey).delete(ws);if(!rooms.get(m.roomKey).size){rooms.delete(m.roomKey);buffers.delete(m.roomKey)}}}
-const server=http.createServer((req,res)=>{if(req.url==='/health'){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({ok:true,players:presence.size,guilds:Object.keys(db.guilds).length,alliances:Object.keys(db.alliances).length}))}res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8'});res.end('Aethelgard Online Relay + World Systems OK')});
+const server=http.createServer((req,res)=>{if(req.url==='/health'||req.url==='/'){res.writeHead(200,{'Content-Type':'application/json','Access-Control-Allow-Origin':'*','Cache-Control':'no-store'});return res.end(JSON.stringify({ok:true,players:presence.size,guilds:Object.keys(db.guilds).length,alliances:Object.keys(db.alliances).length}))}res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Access-Control-Allow-Origin':'*'});res.end('Aethelgard Online Relay + World Systems OK')});
 const wss=new WebSocketServer({server,maxPayload:16384});
 wss.on('connection',ws=>{const m={srv:null,id:null,zone:null,roomKey:null,count:0};clients.set(ws,m);ws.isAlive=true;ws.on('pong',()=>ws.isAlive=true);
- ws.on('message',raw=>{if(++m.count>90)return;let x;try{x=JSON.parse(raw.toString())}catch{return}if(!x||typeof x!=='object'||Array.isArray(x))return;const srv=clean(x.srv||m.srv||'Aethelgard',32),claimed=clean(x.id||x.fromId||m.id,80);if(!m.srv)m.srv=srv;if(m.srv!==srv)return;if(!m.id&&okId(claimed))m.id=claimed;if(claimed&&claimed!==m.id)return;if(!m.id)return;
+ ws.on('message',raw=>{if(++m.count>600)return;let x;try{x=JSON.parse(raw.toString())}catch{return}if(!x||typeof x!=='object'||Array.isArray(x))return;const srv=clean(x.srv||m.srv||'Aethelgard',32),claimed=clean(x.id||x.fromId||m.id,80);if(!m.srv)m.srv=srv;if(m.srv!==srv)return;if(!m.id&&okId(claimed))m.id=claimed;if(claimed&&claimed!==m.id)return;if(!m.id)return;
+  if(x.type==='AETH_PING'){const pr=presence.get(key(m.srv,m.id));if(pr)pr.seen=Date.now();return send(ws,{type:'AETH_PONG',t:Date.now()})}
   if(x.type==='AETH_PEER_LEAVE'){drop(ws,m);return}
   if(['AETH_WORLD_HELLO','AETH_WORLD_GET'].includes(x.type)||/^(AETH_FACTION_|AETH_GUILD_|AETH_ALLIANCE_|AETH_AGGRO_|AETH_PVP_|AETH_KOLI_)/.test(x.type||''))return handle(ws,m,x);
   if(x.type==='AETH_PEER_ENC'){if(typeof x.z==='string'&&x.z){m.zone=clean(x.z,64);const rk=m.srv+':'+m.zone;if(m.roomKey!==rk){if(m.roomKey&&rooms.has(m.roomKey))rooms.get(m.roomKey).delete(ws);m.roomKey=rk;if(!rooms.has(rk))rooms.set(rk,new Set());rooms.get(rk).add(ws)}presence.set(key(m.srv,m.id),{zone:m.zone,ws,seen:Date.now()})}if(m.roomKey){if(!buffers.has(m.roomKey))buffers.set(m.roomKey,[]);buffers.get(m.roomKey).push(x)}broadcast(m.srv,x,ws);return}
@@ -75,4 +76,13 @@ wss.on('connection',ws=>{const m={srv:null,id:null,zone:null,roomKey:null,count:
 const batch=setInterval(()=>{for(const [k,b] of buffers){if(!b.length)continue;const peers=rooms.get(k);if(peers&&peers.size>1){const data=JSON.stringify({type:'AETH_BATCH',items:b});for(const c of peers)if(c.readyState===c.OPEN)c.send(data)}buffers.set(k,[])}},100);
 const heartbeat=setInterval(()=>{for(const [ws,m] of clients){m.count=0;if(!ws.isAlive){drop(ws,m);clients.delete(ws);ws.terminate();continue}ws.isAlive=false;ws.ping()}const now=Date.now();for(const [k,v] of presence)if(now-v.seen>30000)presence.delete(k)},10000);
 wss.on('close',()=>{clearInterval(batch);clearInterval(heartbeat)});
-server.listen(PORT,()=>console.log('Aethelgard relay + world systems listening on '+PORT));
+wss.on('error',e=>console.error('wss:',e.message));
+process.on('uncaughtException',e=>console.error('uncaught:',e));
+process.on('unhandledRejection',e=>console.error('unhandled:',e));
+// Sauvegarde immédiate à l'arrêt (redéploiement / mise en veille de l'hébergeur)
+function flush(){try{fs.writeFileSync(DATA+'.tmp',JSON.stringify(db));fs.renameSync(DATA+'.tmp',DATA)}catch(e){console.error('flush:',e.message)}}
+process.on('SIGTERM',()=>{flush();process.exit(0)});process.on('SIGINT',()=>{flush();process.exit(0)});
+// Auto-ping de l'URL publique (Render fournit RENDER_EXTERNAL_URL) pour limiter la mise en veille
+const SELF_URL=process.env.RENDER_EXTERNAL_URL||process.env.SELF_URL;
+if(SELF_URL&&typeof fetch==='function')setInterval(()=>{fetch(SELF_URL.replace(/\/+$/,'')+'/health').catch(()=>{})},10*60*1000);
+server.listen(PORT,'0.0.0.0',()=>console.log('Aethelgard relay + world systems listening on '+PORT));
