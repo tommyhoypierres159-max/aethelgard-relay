@@ -1,169 +1,49 @@
-const http = require("http");
-const { WebSocketServer } = require("ws");
-
-const PORT = process.env.PORT || 3000;
-
-const server = http.createServer((req, res) => {
-  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-  res.end("Aethelgard Online WebSocket Relay OK");
-});
-
-const wss = new WebSocketServer({ server, maxPayload: 16384 });
-
-// clients: Map<WebSocket, { srv: string|null, id: string|null, roomKey: string|null, msgCount: number }>
-const clients = new Map();
-const rooms = new Map();       // "Serveur:Zone" -> Set<WebSocket>
-const roomBuffers = new Map(); // "Serveur:Zone" -> Array<object>
-
-function joinRoom(ws, meta, roomKey) {
-  if (!roomKey || meta.roomKey === roomKey) return;
-  if (meta.roomKey && rooms.has(meta.roomKey)) {
-    rooms.get(meta.roomKey).delete(ws);
-    if (rooms.get(meta.roomKey).size === 0) {
-      rooms.delete(meta.roomKey);
-      roomBuffers.delete(meta.roomKey);
-    }
-  }
-  meta.roomKey = roomKey;
-  if (!rooms.has(roomKey)) rooms.set(roomKey, new Set());
-  rooms.get(roomKey).add(ws);
+'use strict';
+const http=require('http'),fs=require('fs'),path=require('path');
+const {WebSocketServer}=require('ws');
+const PORT=process.env.PORT||3000, DATA=process.env.AETH_DATA_FILE||path.join(__dirname,'aethelgard-world-data.json');
+const load=()=>{try{return JSON.parse(fs.readFileSync(DATA,'utf8'))}catch{return {players:{},guilds:{},alliances:{}}}};
+const db=load(),clients=new Map(),rooms=new Map(),buffers=new Map(),presence=new Map(),queues=new Map(),duelInvites=new Map();
+const clean=(v,n=80)=>String(v??'').replace(/[<>\u0000-\u001f]/g,'').trim().slice(0,n);
+const okId=v=>typeof v==='string'&&/^[\w-]{3,80}$/.test(v),key=(s,id)=>`${s}:${id}`,id=p=>`${p}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2,7)}`;
+let saveTimer;function save(){if(saveTimer)return;saveTimer=setTimeout(()=>{saveTimer=null;try{fs.writeFileSync(DATA+'.tmp',JSON.stringify(db));fs.renameSync(DATA+'.tmp',DATA)}catch(e){console.error('save:',e.message)}},300)}
+function player(s,idv){if(!okId(idv))return null;const k=key(s,idv);return db.players[k]||(db.players[k]={id:idv,srv:s,name:'Aventurier',level:1,faction:null,guildId:null,allianceId:null,pvpWins:0,pvpLosses:0,honor:0})}
+const send=(ws,o)=>{if(ws&&ws.readyState===ws.OPEN)ws.send(JSON.stringify(o))};
+function broadcast(s,o,except){const d=JSON.stringify(o);for(const [w,m] of clients)if(w!==except&&m.srv===s&&w.readyState===w.OPEN)w.send(d)}
+function guild(p){return p?.guildId?db.guilds[p.guildId]:null}function alliance(g){return g?.allianceId?db.alliances[g.allianceId]:null}
+function state(ws,m){const p=player(m.srv,m.id),g=guild(p),a=alliance(g);send(ws,{type:'AETH_WORLD_STATE',srv:m.srv,player:p,guild:g?{id:g.id,name:g.name,leader:g.leader,roles:g.roles,allianceId:g.allianceId}:null,alliance:a?{id:a.id,name:a.name,guilds:a.guilds}:null,guildInvites:Object.values(db.guilds).filter(x=>x.srv===m.srv&&x.invites.includes(p.id)).map(x=>({id:x.id,name:x.name})),allianceInvites:Object.values(db.alliances).filter(x=>x.srv===m.srv&&x.invites.includes(g?.id)).map(x=>({id:x.id,name:x.name}))})}
+function error(ws,m,code,message){send(ws,{type:'AETH_WORLD_ERROR',srv:m.srv,code,message})}
+function removeQueue(s,idv){for(const [k,q] of queues){if(k.startsWith(s+':')){const n=q.filter(x=>x.id!==idv);if(n.length)queues.set(k,n);else queues.delete(k)}}}
+function members(g){return Object.keys(g.roles||{})}
+function handle(ws,m,x){const p=player(m.srv,m.id);if(!p)return;
+ if(x.type==='AETH_WORLD_HELLO'||x.type==='AETH_WORLD_GET'){if(x.name)p.name=clean(x.name,24)||p.name;if(Number.isFinite(+x.lv))p.level=Math.max(1,Math.min(200,+x.lv|0));if(x.z){m.zone=clean(x.z,64);presence.set(key(m.srv,m.id),{zone:m.zone,ws,seen:Date.now()})}save();return state(ws,m)}
+ if(x.type==='AETH_FACTION_CHOOSE'){if(!['Bonta','Brakmar'].includes(x.faction))return error(ws,m,'FACTION','Faction invalide.');if(p.faction&&p.faction!==x.faction)return error(ws,m,'LOCKED','La faction est verrouillée pour ce personnage.');p.faction=x.faction;save();state(ws,m);return}
+ if(x.type==='AETH_GUILD_CREATE'){const n=clean(x.name,24);if(n.length<3)return error(ws,m,'NAME','Nom trop court.');if(p.guildId)return error(ws,m,'MEMBER','Tu as déjà une guilde.');if(Object.values(db.guilds).some(g=>g.srv===m.srv&&g.name.toLowerCase()===n.toLowerCase()))return error(ws,m,'EXISTS','Nom déjà utilisé.');const gid=id('guild');db.guilds[gid]={id:gid,srv:m.srv,name:n,leader:p.id,roles:{[p.id]:'leader'},invites:[],allianceId:null};p.guildId=gid;save();return state(ws,m)}
+ if(x.type==='AETH_GUILD_INVITE'){const g=guild(p),t=player(m.srv,clean(x.toId));if(!g||!['leader','officer'].includes(g.roles[p.id]))return error(ws,m,'PERMISSION','Chef/officier requis.');if(!t||t.guildId)return error(ws,m,'TARGET','Joueur indisponible.');if(!g.invites.includes(t.id))g.invites.push(t.id);const pr=presence.get(key(m.srv,t.id));send(pr?.ws,{type:'AETH_WORLD_INVITE',kind:'guild',guild:{id:g.id,name:g.name},srv:m.srv});save();return}
+ if(x.type==='AETH_GUILD_ACCEPT'){const g=db.guilds[clean(x.guildId,100)];if(!g||g.srv!==m.srv||!g.invites.includes(p.id)||p.guildId)return error(ws,m,'INVITE','Invitation invalide.');if(members(g).length>=50)return error(ws,m,'FULL','Guilde complète.');g.invites=g.invites.filter(v=>v!==p.id);g.roles[p.id]='member';p.guildId=g.id;save();return state(ws,m)}
+ if(x.type==='AETH_GUILD_LEAVE'){const g=guild(p);if(!g)return error(ws,m,'NO_GUILD','Aucune guilde.');if(g.leader===p.id&&members(g).length>1)return error(ws,m,'LEADER','Transfère le rôle de chef avant de partir.');delete g.roles[p.id];p.guildId=null;if(!members(g).length)delete db.guilds[g.id];save();return state(ws,m)}
+ if(x.type==='AETH_ALLIANCE_CREATE'){const g=guild(p),n=clean(x.name,24);if(!g||g.leader!==p.id)return error(ws,m,'PERMISSION','Chef de guilde requis.');if(g.allianceId)return error(ws,m,'IN_ALLIANCE','Guilde déjà alliée.');if(n.length<3)return error(ws,m,'NAME','Nom trop court.');const aid=id('alliance');db.alliances[aid]={id:aid,srv:m.srv,name:n,leader:g.id,guilds:[g.id],invites:[]};g.allianceId=aid;save();return state(ws,m)}
+ if(x.type==='AETH_ALLIANCE_INVITE'){const g=guild(p),a=alliance(g),tg=db.guilds[clean(x.guildId,100)];if(!g||g.leader!==p.id||!a||a.leader!==g.id)return error(ws,m,'PERMISSION','Chef de l’alliance requis.');if(!tg||tg.srv!==m.srv||tg.allianceId)return error(ws,m,'TARGET','Guilde cible invalide.');if(!a.invites.includes(tg.id))a.invites.push(tg.id);for(const mid of members(tg))send(presence.get(key(m.srv,mid))?.ws,{type:'AETH_WORLD_INVITE',kind:'alliance',alliance:{id:a.id,name:a.name},srv:m.srv});save();return}
+ if(x.type==='AETH_ALLIANCE_ACCEPT'){const g=guild(p),a=db.alliances[clean(x.allianceId,100)];if(!g||g.leader!==p.id||!a||a.srv!==m.srv||!a.invites.includes(g.id)||g.allianceId)return error(ws,m,'INVITE','Invitation invalide.');a.invites=a.invites.filter(v=>v!==g.id);a.guilds.push(g.id);g.allianceId=a.id;save();return state(ws,m)}
+ if(x.type==='AETH_ALLIANCE_LEAVE'){const g=guild(p),a=alliance(g);if(!g||g.leader!==p.id||!a||a.leader===g.id)return error(ws,m,'PERMISSION','Seul le chef d’une guilde non fondatrice peut quitter.');a.guilds=a.guilds.filter(v=>v!==g.id);g.allianceId=null;save();return state(ws,m)}
+ if(x.type==='AETH_AGGRO_REQUEST'){const t=player(m.srv,clean(x.toId)),pr=presence.get(key(m.srv,x.toId));if(!p.faction)return error(ws,m,'FACTION','Choisis Bonta ou Brâkmar.');if(!t||!pr)return error(ws,m,'OFFLINE','Joueur hors ligne.');if(!t.faction||t.faction===p.faction)return error(ws,m,'FACTION_TARGET','Seule la faction adverse peut être agressée.');if(!m.zone||m.zone!==pr.zone)return error(ws,m,'ZONE','Même zone obligatoire.');const inv={fromId:p.id,fromName:p.name,toId:t.id,zone:m.zone,expires:Date.now()+20000};duelInvites.set(key(m.srv,t.id),inv);send(pr.ws,{type:'AETH_AGGRO_INCOMING',invite:inv,srv:m.srv});return}
+ if(x.type==='AETH_AGGRO_REPLY'){const k=key(m.srv,p.id),inv=duelInvites.get(k);duelInvites.delete(k);if(!inv||inv.expires<Date.now())return error(ws,m,'EXPIRED','Demande expirée.');const from=presence.get(key(m.srv,inv.fromId));if(!x.accept){send(from?.ws,{type:'AETH_AGGRO_DECLINED',toName:p.name,srv:m.srv});return}if(!from||from.zone!==inv.zone||m.zone!==inv.zone)return error(ws,m,'ZONE','Un joueur a changé de zone.');const payload={type:'AETH_AGGRO_READY',matchId:id('aggro'),mode:'1v1',players:[{id:inv.fromId,name:inv.fromName},{id:p.id,name:p.name}],srv:m.srv};send(from.ws,payload);send(ws,payload);return}
+ if(x.type==='AETH_KOLI_QUEUE'){const mode=String(x.mode||'1v1');if(!['1v1','2v2','3v3'].includes(mode))return error(ws,m,'MODE','Mode invalide.');if(!p.faction)return error(ws,m,'FACTION','Choisis une faction avant le Kolizéum.');const k=m.srv+':'+mode;removeQueue(m.srv,p.id);const q=queues.get(k)||[];q.push({id:p.id,ws,level:p.level,joined:Date.now()});const need=2*Number(mode[0]);send(ws,{type:'AETH_KOLI_QUEUED',mode,position:q.length,srv:m.srv});while(q.length>=need){const group=q.splice(0,need),avg=group.reduce((a,v)=>a+v.level,0)/need;if(Math.max(...group.map(v=>v.level))-Math.min(...group.map(v=>v.level))>Math.max(20,avg*.35)&&Date.now()-group[0].joined<90000){q.unshift(...group);break}const players=group.map(v=>({id:v.id,level:v.level})),teams=[players.filter((_,i)=>i%2===0),players.filter((_,i)=>i%2===1)],match={type:'AETH_KOLI_MATCH_FOUND',matchId:id('koli'),mode,teams,srv:m.srv};group.forEach(v=>send(v.ws,match))}if(q.length)queues.set(k,q);else queues.delete(k);return}
+ if(x.type==='AETH_KOLI_CANCEL'){removeQueue(m.srv,p.id);send(ws,{type:'AETH_KOLI_CANCELLED',srv:m.srv});return}
 }
-
-function removeFromRoom(ws, meta) {
-  if (meta && meta.roomKey && rooms.has(meta.roomKey)) {
-    rooms.get(meta.roomKey).delete(ws);
-    if (rooms.get(meta.roomKey).size === 0) {
-      rooms.delete(meta.roomKey);
-      roomBuffers.delete(meta.roomKey);
-    }
-    meta.roomKey = null;
-  }
-}
-
-function broadcastToServer(srvName, payloadStr, senderWs = null) {
-  if (!srvName) return;
-  for (const [ws, meta] of clients.entries()) {
-    if (ws === senderWs) continue;
-    if (ws.readyState !== ws.OPEN) continue;
-    if (meta.srv !== srvName) continue;
-    ws.send(payloadStr);
-  }
-}
-
-function sendPeerLeave(ws, meta) {
-  if (!meta || !meta.srv || !meta.id) return;
-  const leavePayload = JSON.stringify({
-    type: "AETH_PEER_LEAVE",
-    id: meta.id,
-    srv: meta.srv,
-    ts: Date.now()
-  });
-  broadcastToServer(meta.srv, leavePayload, ws);
-}
-
-wss.on("connection", (ws) => {
-  const meta = { srv: null, id: null, roomKey: null, msgCount: 0 };
-  clients.set(ws, meta);
-  ws.isAlive = true;
-
-  ws.on("pong", () => {
-    ws.isAlive = true;
-  });
-
-  ws.on("message", (raw) => {
-    meta.msgCount++;
-    if (meta.msgCount > 60) return;
-
-    let pkt;
-    try {
-      pkt = JSON.parse(raw.toString("utf8"));
-    } catch {
-      return;
-    }
-    if (!pkt || typeof pkt !== "object") return;
-
-    const srvName = typeof pkt.srv === "string" && pkt.srv.trim() ? pkt.srv.trim() : meta.srv;
-    const playerId =
-      typeof pkt.id === "string" && pkt.id
-        ? pkt.id
-        : (typeof pkt.fromId === "string" && pkt.fromId ? pkt.fromId : meta.id);
-
-    if (srvName) meta.srv = srvName;
-    if (playerId) meta.id = playerId;
-
-    if (!meta.srv) return;
-
-    if (pkt.type === "AETH_PEER_LEAVE") {
-      removeFromRoom(ws, meta);
-      sendPeerLeave(ws, meta);
-      return;
-    }
-
-    if (typeof pkt.z === "string" && pkt.z) {
-      joinRoom(ws, meta, `${meta.srv}:${pkt.z}`);
-    }
-
-    if (pkt.type === "AETH_PEER_ENC" && meta.roomKey) {
-      if (!roomBuffers.has(meta.roomKey)) roomBuffers.set(meta.roomKey, []);
-      roomBuffers.get(meta.roomKey).push(pkt);
-      // Diffuse aussi au niveau du serveur pour la liste des connectes et les changements de zone
-      broadcastToServer(meta.srv, JSON.stringify(pkt), ws);
-      return;
-    }
-
-    broadcastToServer(meta.srv, JSON.stringify(pkt), ws);
-  });
-
-  ws.on("close", () => {
-    const currentMeta = clients.get(ws) || meta;
-    removeFromRoom(ws, currentMeta);
-    clients.delete(ws);
-    sendPeerLeave(ws, currentMeta);
-  });
-
-  ws.on("error", () => {
-    const currentMeta = clients.get(ws) || meta;
-    removeFromRoom(ws, currentMeta);
-    clients.delete(ws);
-  });
+function drop(ws,m){if(m.id&&m.srv){presence.delete(key(m.srv,m.id));removeQueue(m.srv,m.id);broadcast(m.srv,{type:'AETH_PEER_LEAVE',id:m.id,srv:m.srv},ws)}if(m.roomKey&&rooms.has(m.roomKey)){rooms.get(m.roomKey).delete(ws);if(!rooms.get(m.roomKey).size){rooms.delete(m.roomKey);buffers.delete(m.roomKey)}}}
+const server=http.createServer((req,res)=>{if(req.url==='/health'){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({ok:true,players:presence.size,guilds:Object.keys(db.guilds).length,alliances:Object.keys(db.alliances).length}))}res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8'});res.end('Aethelgard Online Relay + World Systems OK')});
+const wss=new WebSocketServer({server,maxPayload:16384});
+wss.on('connection',ws=>{const m={srv:null,id:null,zone:null,roomKey:null,count:0};clients.set(ws,m);ws.isAlive=true;ws.on('pong',()=>ws.isAlive=true);
+ ws.on('message',raw=>{if(++m.count>90)return;let x;try{x=JSON.parse(raw.toString())}catch{return}if(!x||typeof x!=='object'||Array.isArray(x))return;const srv=clean(x.srv||m.srv||'Aethelgard',32),claimed=clean(x.id||x.fromId||m.id,80);if(!m.srv)m.srv=srv;if(m.srv!==srv)return;if(!m.id&&okId(claimed))m.id=claimed;if(claimed&&claimed!==m.id)return;if(!m.id)return;
+  if(x.type==='AETH_PEER_LEAVE'){drop(ws,m);return}
+  if(['AETH_WORLD_HELLO','AETH_WORLD_GET'].includes(x.type)||/^(AETH_FACTION_|AETH_GUILD_|AETH_ALLIANCE_|AETH_AGGRO_|AETH_KOLI_)/.test(x.type||''))return handle(ws,m,x);
+  if(x.type==='AETH_PEER_ENC'){if(typeof x.z==='string'&&x.z){m.zone=clean(x.z,64);const rk=m.srv+':'+m.zone;if(m.roomKey!==rk){if(m.roomKey&&rooms.has(m.roomKey))rooms.get(m.roomKey).delete(ws);m.roomKey=rk;if(!rooms.has(rk))rooms.set(rk,new Set());rooms.get(rk).add(ws)}presence.set(key(m.srv,m.id),{zone:m.zone,ws,seen:Date.now()})}if(m.roomKey){if(!buffers.has(m.roomKey))buffers.set(m.roomKey,[]);buffers.get(m.roomKey).push(x)}broadcast(m.srv,x,ws);return}
+  // Existing party, trade, combat and chat packets continue to relay unchanged.
+  broadcast(m.srv,x,ws);
+ });ws.on('close',()=>{drop(ws,m);clients.delete(ws)});ws.on('error',()=>{drop(ws,m);clients.delete(ws)});
 });
-
-// Envoi groupe des positions par zone toutes les 100 ms
-const batchTimer = setInterval(() => {
-  for (const [roomKey, batch] of roomBuffers.entries()) {
-    if (!batch.length) continue;
-    const peers = rooms.get(roomKey);
-    if (peers && peers.size > 1) {
-      const payload = JSON.stringify({ type: "AETH_BATCH", items: batch });
-      for (const client of peers) {
-        if (client.readyState === client.OPEN) client.send(payload);
-      }
-    }
-    roomBuffers.set(roomKey, []);
-  }
-}, 100);
-
-// Reset anti-spam + heartbeat toutes les 10 secondes
-const heartbeat = setInterval(() => {
-  for (const [ws, meta] of clients.entries()) {
-    meta.msgCount = 0;
-    if (ws.isAlive === false) {
-      removeFromRoom(ws, meta);
-      clients.delete(ws);
-      ws.terminate();
-      sendPeerLeave(ws, meta);
-      continue;
-    }
-    ws.isAlive = false;
-    ws.ping();
-  }
-}, 10000);
-
-wss.on("close", () => {
-  clearInterval(batchTimer);
-  clearInterval(heartbeat);
-});
-
-server.listen(PORT, () => {
-  console.log("Relais WebSocket Aethelgard actif sur le port " + PORT);
-});
+const batch=setInterval(()=>{for(const [k,b] of buffers){if(!b.length)continue;const peers=rooms.get(k);if(peers&&peers.size>1){const data=JSON.stringify({type:'AETH_BATCH',items:b});for(const c of peers)if(c.readyState===c.OPEN)c.send(data)}buffers.set(k,[])}},100);
+const heartbeat=setInterval(()=>{for(const [ws,m] of clients){m.count=0;if(!ws.isAlive){drop(ws,m);clients.delete(ws);ws.terminate();continue}ws.isAlive=false;ws.ping()}const now=Date.now();for(const [k,v] of presence)if(now-v.seen>30000)presence.delete(k)},10000);
+wss.on('close',()=>{clearInterval(batch);clearInterval(heartbeat)});
+server.listen(PORT,()=>console.log('Aethelgard relay + world systems listening on '+PORT));
